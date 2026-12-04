@@ -236,17 +236,21 @@ async function getDynamicExamBlueprint(examType, classLevel, subject) {
 // 1. AUTO LESSON PLANNER (DAY-WISE JSON)
 // ==========================================
 export const generateLessonPlan = async (req, res) => {
-    const { 
-        chapterId, 
-        durationMinutes = 45, 
+    const {
+        chapterId,
+        durationMinutes = 45,
         userInfo,
         topic,
         noOfPeriods = 5
     } = req.body || {};
 
     const teacherId = userInfo?.id || 3;
+    const periodsCount = Math.max(1, parseInt(noOfPeriods, 10) || 5);
+    const periodDuration = Math.max(1, parseInt(durationMinutes, 10) || 45);
 
-    if (!chapterId) return res.status(400).json({ error: "Chapter ID is required" });
+    if (!chapterId) {
+        return res.status(400).json({ error: "Chapter ID is required" });
+    }
 
     try {
         // Join using m.entity_id (chapter_id) OR m.file_id (content_format reference)
@@ -263,23 +267,32 @@ export const generateLessonPlan = async (req, res) => {
             LIMIT 1
         `, [chapterId]);
 
-        if (result.rows.length === 0) return res.status(404).json({ error: "Chapter not found in database" });
-        
-        const row = result.rows[0];
-        const chapter_name = row.chapter_name || row.content_title || "Chapter";
-        const finalTopic = topic && topic.trim() !== '' ? topic : chapter_name;
-        
-        const textContent = (row.text_column || row.full_text_content || '').trim();
-        const isPdfFormat = (row.content_format && String(row.content_format).toLowerCase().includes('pdf')) || Boolean(row.file_url);
-        const pdfUrl = normalizeStorageUrl(row.file_url);
+        if (result.rows.length === 0) {
+            return res.status(404).json({ error: "Chapter not found in database" });
+        }
 
-        let aiParts = [];
+        const row = result.rows[0];
+        const chapter_name = (row.chapter_name || row.content_title || "Chapter").trim();
+        const finalTopic = topic && String(topic).trim() !== '' ? String(topic).trim() : chapter_name;
+
+        const textContent = String(row.text_column || row.full_text_content || '').trim();
+        const rawFileUrl = row.file_url && String(row.file_url).trim() !== '' ? String(row.file_url).trim() : '';
+        const isPdfFormat =
+            (row.content_format && String(row.content_format).toLowerCase().includes('pdf')) ||
+            Boolean(rawFileUrl);
+        const pdfUrl = rawFileUrl ? normalizeStorageUrl(rawFileUrl) : '';
+
+        const aiParts = [];
         let contentPrompt = "";
         let pdfLoaded = false;
 
         if ((isPdfFormat || !textContent) && pdfUrl) {
             try {
-                const pdfResponse = await axios.get(pdfUrl, { responseType: 'arraybuffer', timeout: 30000 });
+                const pdfResponse = await axios.get(pdfUrl, {
+                    responseType: 'arraybuffer',
+                    timeout: 30000
+                });
+
                 aiParts.push({
                     inlineData: {
                         data: Buffer.from(pdfResponse.data).toString('base64'),
@@ -289,29 +302,31 @@ export const generateLessonPlan = async (req, res) => {
                 contentPrompt = `\nTEXTBOOK CONTENT: (Please refer strictly to the attached PDF document for the chapter text).\n`;
                 pdfLoaded = true;
             } catch (pdfErr) {
-                console.warn(`⚠️ PDF download failed (${pdfUrl}), falling back to full_text_content:`, pdfErr.message);
+                console.warn(`⚠️ PDF download failed (${pdfUrl}), falling back to text content:`, pdfErr.message);
             }
         }
 
         if (!pdfLoaded && textContent) {
             contentPrompt = `\nTEXTBOOK CONTENT:\n"""\n${textContent}\n"""\n`;
         } else if (!pdfLoaded && !textContent) {
-            return res.status(404).json({ error: "No chapter content (PDF in sgs_file_storage_metadata or text) found to generate lesson plan." });
+            return res.status(404).json({
+                error: "No chapter content (PDF in sgs_file_storage_metadata or text) found to generate lesson plan."
+            });
         }
 
         const promptText = `
 You are an expert school teacher. Create a day-wise lesson plan for the chapter "${finalTopic}".
-You have exactly ${noOfPeriods} days (periods) to complete this chapter.
+You have exactly ${periodsCount} days (periods) of ${periodDuration} minutes each to complete this chapter.
 ${contentPrompt}
 CRITICAL INSTRUCTIONS:
-1. Divide the chapter content logically across exactly ${noOfPeriods} days.
+1. Divide the chapter content logically across exactly ${periodsCount} days.
 2. Focus ONLY on the textbook content provided. Do not invent unrelated topics.
 3. You MUST return ONLY a valid JSON object matching the exact structure below. Do not include markdown blocks or plain text.
 
 REQUIRED JSON STRUCTURE:
 {
   "chapter": "${finalTopic}",
-  "total_days": ${noOfPeriods},
+  "total_days": ${periodsCount},
   "days": [
     {
       "day_no": 1,
@@ -323,23 +338,32 @@ REQUIRED JSON STRUCTURE:
   ]
 }
 `;
-        
+
         aiParts.unshift({ text: promptText });
 
         const aiInput = aiParts.length === 1 && aiParts[0].text ? aiParts[0].text : aiParts;
         const aiResult = await model.generateContent(aiInput);
         const rawText = extractAIText(aiResult);
-        
-        let cleanedText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+
+        const cleanedText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
         const jsonMatch = cleanedText.match(/\{[\s\S]*\}/);
-        
-        if (!jsonMatch) throw new Error("Failed to parse AI output into valid JSON.");
-        const structuredPlan = JSON.parse(jsonMatch[0]);
+
+        if (!jsonMatch) {
+            throw new Error("Failed to parse AI output into valid JSON.");
+        }
+
+        const parsedPlan = JSON.parse(jsonMatch[0]);
+        const structuredPlan = {
+            ...parsedPlan,
+            chapter: parsedPlan.chapter || finalTopic,
+            total_days: periodsCount,
+            days: Array.isArray(parsedPlan.days) ? parsedPlan.days : []
+        };
 
         await logAIUsage(
-            userInfo, 
-            "Teacher Dashboard", 
-            "Generate Day-wise Lesson Plan", 
+            userInfo,
+            "Teacher Dashboard",
+            "Generate Day-wise Lesson Plan",
             aiResult.usageMetadata || aiResult.response?.usageMetadata
         );
 
@@ -347,16 +371,19 @@ REQUIRED JSON STRUCTURE:
             await pool.query(
                 `INSERT INTO sgs_lesson_plans (teacher_id, title, chapter_id, chapter_text, duration_minutes, created_at)
                  VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)`,
-                [teacherId, `Day-wise Plan: ${finalTopic}`, chapterId, chapter_name, durationMinutes]
+                [teacherId, `Day-wise Plan: ${finalTopic}`, chapterId, chapter_name, periodDuration]
             );
         } catch (dbErr) {
             console.warn("⚠️ Non-blocking: Could not save to sgs_lesson_plans:", dbErr.message);
         }
 
-        res.json({ lessonPlan: structuredPlan });
+        return res.json({ lessonPlan: structuredPlan });
     } catch (err) {
         console.error("🚨 LESSON PLAN CRASH:", err);
-        res.status(500).json({ error: "Failed to generate lesson plan.", details: err.message });
+        return res.status(500).json({
+            error: "Failed to generate lesson plan.",
+            details: err.message
+        });
     }
 };
 
