@@ -1271,8 +1271,8 @@ Formatting Rules: Create clean notes, use headings, use bullet points. No markdo
 // 7. STUDENT ANALYTICS
 // ==========================================
 export const getSingleStudentAnalytics = async (req, res) => {
-    const { studentId, studentName, subject = "all", userInfo } = req.body;
-    const teacherId = userInfo?.id || 3;
+    const { studentId, studentName, subject = "all", teacherId: bodyTeacherId, userInfo } = req.body || {};
+    const teacherId = bodyTeacherId ?? userInfo?.id ?? null;
 
     try {
         if (!studentId && !studentName) {
@@ -1283,14 +1283,28 @@ export const getSingleStudentAnalytics = async (req, res) => {
         }
 
         let query = `
-            SELECT a.title AS test_name, a.assessment_type AS type, ar.percentage AS score
+            SELECT
+                a.title AS test_name,
+                a.assessment_type AS type,
+                a.subject AS subject,
+                COALESCE(
+                    ar.percentage,
+                    CASE
+                        WHEN ar.marks_obtained IS NOT NULL AND NULLIF(a.max_marks, 0) IS NOT NULL
+                        THEN ROUND((ar.marks_obtained::numeric / a.max_marks::numeric) * 100, 2)
+                        ELSE NULL
+                    END
+                ) AS score
             FROM sgs_assessment_results ar
-            JOIN assessments a ON ar.assessment_id = a.assessment_id
+            JOIN sgs_assessments a ON ar.assessment_id = a.assessment_id
             JOIN sgs_student_master s ON ar.student_id = s.student_id
-            WHERE a.teacher_id = $1
-              AND ar.percentage IS NOT NULL
+            WHERE COALESCE(ar.is_absent, false) = false
+              AND (
+                  ar.percentage IS NOT NULL
+                  OR (ar.marks_obtained IS NOT NULL AND NULLIF(a.max_marks, 0) IS NOT NULL)
+              )
         `;
-        let params = [teacherId];
+        const params = [];
 
         if (studentId) {
             query += ` AND s.student_id = $${params.length + 1}`;
@@ -1300,12 +1314,17 @@ export const getSingleStudentAnalytics = async (req, res) => {
             params.push(`%${studentName}%`);
         }
 
-        if (subject && subject !== "all") {
+        if (teacherId !== null && teacherId !== undefined && String(teacherId).trim() !== "") {
+            query += ` AND (a.teacher_id IS NULL OR CAST(a.teacher_id AS TEXT) = $${params.length + 1})`;
+            params.push(String(teacherId).trim());
+        }
+
+        if (subject && String(subject).toLowerCase() !== "all") {
             query += ` AND a.subject ILIKE $${params.length + 1}`;
             params.push(`%${subject}%`);
         }
 
-        query += ` ORDER BY a.assessment_date DESC LIMIT 5;`;
+        query += ` ORDER BY a.assessment_date DESC NULLS LAST, ar.result_id DESC LIMIT 5;`;
 
         const dbResult = await pool.query(query, params);
         const studentData = dbResult.rows;
@@ -1340,26 +1359,45 @@ Maximum 4 bullet points. Plain text only.
 // 8. CLASS PERFORMANCE ANALYTICS
 // ==========================================
 export const getClassAnalytics = async (req, res) => {
-    const { subject = "all", userInfo } = req.body;
-    const teacherId = userInfo?.id || 3;
+    const { subject = "all", teacherId: bodyTeacherId, userInfo } = req.body || {};
+    const teacherId = bodyTeacherId ?? userInfo?.id ?? null;
 
     try {
         let query = `
-            SELECT s.full_name AS student, ROUND(AVG(ar.percentage), 2) AS overall_score
+            SELECT
+                s.full_name AS student,
+                ROUND(AVG(
+                    COALESCE(
+                        ar.percentage,
+                        CASE
+                            WHEN ar.marks_obtained IS NOT NULL AND NULLIF(a.max_marks, 0) IS NOT NULL
+                            THEN ROUND((ar.marks_obtained::numeric / a.max_marks::numeric) * 100, 2)
+                            ELSE NULL
+                        END
+                    )
+                ), 2) AS overall_score
             FROM sgs_assessment_results ar
             JOIN sgs_student_master s ON ar.student_id = s.student_id
-            JOIN assessments a ON ar.assessment_id = a.assessment_id
-            WHERE a.teacher_id = $1
-              AND ar.percentage IS NOT NULL
+            JOIN sgs_assessments a ON ar.assessment_id = a.assessment_id
+            WHERE COALESCE(ar.is_absent, false) = false
+              AND (
+                  ar.percentage IS NOT NULL
+                  OR (ar.marks_obtained IS NOT NULL AND NULLIF(a.max_marks, 0) IS NOT NULL)
+              )
         `;
-        let params = [teacherId];
+        const params = [];
 
-        if (subject && subject !== "all") {
+        if (teacherId !== null && teacherId !== undefined && String(teacherId).trim() !== "") {
+            query += ` AND (a.teacher_id IS NULL OR CAST(a.teacher_id AS TEXT) = $${params.length + 1})`;
+            params.push(String(teacherId).trim());
+        }
+
+        if (subject && String(subject).toLowerCase() !== "all") {
             query += ` AND a.subject ILIKE $${params.length + 1}`;
             params.push(`%${subject}%`);
         }
 
-        query += ` GROUP BY s.full_name ORDER BY overall_score DESC;`;
+        query += ` GROUP BY s.student_id, s.full_name ORDER BY overall_score DESC;`;
 
         const dbResult = await pool.query(query, params);
         const classData = dbResult.rows;
