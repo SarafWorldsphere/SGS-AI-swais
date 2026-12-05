@@ -14,7 +14,7 @@ const extractAIText = (aiResult) => {
     if (typeof aiResult?.text === 'string') return aiResult.text;
     if (typeof aiResult?.text === 'function') return aiResult.text();
     if (typeof aiResult?.response?.text === 'function') return aiResult.response.text();
-    if (typeof aiResult?.response?.text === 'string') return aiResult.response.text;
+    if (typeof aiResult?.response?.text === 'string') return aiResult.response.text();
     return '';
 };
 
@@ -553,10 +553,10 @@ CRITICAL COMPETITIVE EXAM PATTERN (${examType}):
 CLASS TEST PATTERN (${targetMarks} Marks):
 - Title: "${title || chapterTitleDisplay}"
 - Create a concise Class Test totaling EXACTLY ${targetMarks} marks:
-  * Section A: Multiple Choice Questions (MCQs) [5 x 1M = 5 Marks]
-  * Section B: Very Short Answer Questions [5 x 1M = 5 Marks]
-  * Section C: Short Answer Questions [3 x 2M = 6 Marks]
-  * Section D: Long / Analytical Question [1 x 4M = 4 Marks]
+  - Section A: Multiple Choice Questions (MCQs) [5 x 1M = 5 Marks]
+  - Section B: Very Short Answer Questions [5 x 1M = 5 Marks]
+  - Section C: Short Answer Questions [3 x 2M = 6 Marks]
+  - Section D: Long / Analytical Question [1 x 4M = 4 Marks]
   (Scale question counts proportionally if Target Total Marks is ${targetMarks} instead of 20).`;
         } else if (matchedBlueprint) {
             patternInstruction = `
@@ -956,9 +956,9 @@ export const generateAssignmentReminders = async (req, res) => {
     try {
         const dbResult = await pool.query(`
             SELECT s.full_name AS student, a.title AS task, a.assessment_date AS due 
-            FROM assessment_results ar 
+            FROM sgs_assessment_results ar 
             JOIN assessments a ON ar.assessment_id = a.assessment_id 
-            JOIN student_master s ON ar.student_id = s.student_id 
+            JOIN sgs_student_master s ON ar.student_id = s.student_id 
             WHERE ar.is_absent = true OR ar.marks_obtained IS NULL 
             LIMIT 5;
         `);
@@ -995,10 +995,10 @@ export const getAssignmentCompletionAlerts = async (req, res) => {
     try {
         const dbResult = await pool.query(`
             SELECT a.title AS task, COUNT(ar.student_id) as total_submitted, ROUND(AVG(ar.percentage), 2) as avg_score
-            FROM assessment_results ar
+            FROM sgs_assessment_results ar
             JOIN assessments a ON ar.assessment_id = a.assessment_id
             WHERE a.teacher_id = $1 AND ar.marks_obtained IS NOT NULL
-            GROUP BY a.title
+            GROUP BY a.title, a.assessment_date
             ORDER BY a.assessment_date DESC
             LIMIT 5;
         `, [teacherId]);
@@ -1068,24 +1068,25 @@ Formatting Rules: Create clean notes, use headings, use bullet points. No markdo
 export const getSingleStudentAnalytics = async (req, res) => {
     const { studentId, studentName, subject = "all", userInfo } = req.body;
     const teacherId = userInfo?.id || 3;
-    
+
     try {
         if (!studentId && !studentName) {
-            return res.json({ 
-                analysis: "• Overall Performance: No academic data found for this student.\nStrengths: Cannot be determined.\nWeaknesses: Cannot be determined.\nOne Recommendation: Conduct and grade an assessment to establish a performance baseline.", 
-                chartData: [] 
+            return res.json({
+                analysis: "• Overall Performance: No academic data found for this student.\nStrengths: Cannot be determined.\nWeaknesses: Cannot be determined.\nOne Recommendation: Conduct and grade an assessment to establish a performance baseline.",
+                chartData: []
             });
         }
 
         let query = `
             SELECT a.title AS test_name, a.assessment_type AS type, ar.percentage AS score
-            FROM assessment_results ar
+            FROM sgs_assessment_results ar
             JOIN assessments a ON ar.assessment_id = a.assessment_id
-            JOIN student_master s ON ar.student_id = s.student_id
+            JOIN sgs_student_master s ON ar.student_id = s.student_id
             WHERE a.teacher_id = $1
+              AND ar.percentage IS NOT NULL
         `;
         let params = [teacherId];
-        
+
         if (studentId) {
             query += ` AND s.student_id = $${params.length + 1}`;
             params.push(studentId);
@@ -1100,17 +1101,17 @@ export const getSingleStudentAnalytics = async (req, res) => {
         }
 
         query += ` ORDER BY a.assessment_date DESC LIMIT 5;`;
-        
+
         const dbResult = await pool.query(query, params);
         const studentData = dbResult.rows;
 
         if (studentData.length === 0) {
-            return res.json({ 
-                analysis: "• Overall Performance: No academic data found for this student in your assessments.\nStrengths: Cannot be determined.\nWeaknesses: Cannot be determined.\nOne Recommendation: Conduct and grade an assessment to establish a performance baseline.", 
-                chartData: [] 
+            return res.json({
+                analysis: "• Overall Performance: No academic data found for this student in your assessments.\nStrengths: Cannot be determined.\nWeaknesses: Cannot be determined.\nOne Recommendation: Conduct and grade an assessment to establish a performance baseline.",
+                chartData: []
             });
         }
-        
+
         const prompt = `
 You are helping a teacher analyse student performance.
 Student Name: ${studentName || 'the student'}
@@ -1140,10 +1141,11 @@ export const getClassAnalytics = async (req, res) => {
     try {
         let query = `
             SELECT s.full_name AS student, ROUND(AVG(ar.percentage), 2) AS overall_score
-            FROM assessment_results ar
-            JOIN student_master s ON ar.student_id = s.student_id
+            FROM sgs_assessment_results ar
+            JOIN sgs_student_master s ON ar.student_id = s.student_id
             JOIN assessments a ON ar.assessment_id = a.assessment_id
             WHERE a.teacher_id = $1
+              AND ar.percentage IS NOT NULL
         `;
         let params = [teacherId];
 
@@ -1153,14 +1155,14 @@ export const getClassAnalytics = async (req, res) => {
         }
 
         query += ` GROUP BY s.full_name ORDER BY overall_score DESC;`;
-        
+
         const dbResult = await pool.query(query, params);
         const classData = dbResult.rows;
 
         if (classData.length === 0) {
-            return res.json({ 
-                analysis: "• Overall class performance: No academic data found for this class in your assessments.\nStrong performers: Cannot be determined.\nStudents needing attention: Cannot be determined.\nTeaching recommendation: Conduct and grade an assessment to establish a performance baseline.", 
-                chartData: [] 
+            return res.json({
+                analysis: "• Overall class performance: No academic data found for this class in your assessments.\nStrong performers: Cannot be determined.\nStudents needing attention: Cannot be determined.\nTeaching recommendation: Conduct and grade an assessment to establish a performance baseline.",
+                chartData: []
             });
         }
 
@@ -1168,8 +1170,13 @@ export const getClassAnalytics = async (req, res) => {
 You are analysing an entire classroom.
 Data: ${JSON.stringify(classData)}
 
-Generate: Overall class performance, Strong performers, Students needing attention, Teaching recommendation.
-Maximum 5 bullet points. Plain text only.
+Generate:
+- Overall class performance
+- Strong performers
+- Students needing attention
+- Teaching recommendation
+
+Maximum 5 bullet points. Plain text only. No markdown. No HTML. No LaTeX.
 `;
         const aiResult = await model.generateContent(prompt);
         const rawText = extractAIText(aiResult);
