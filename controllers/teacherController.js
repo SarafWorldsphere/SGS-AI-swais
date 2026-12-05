@@ -292,12 +292,22 @@ async function getDynamicExamBlueprint(examType, classLevel, subject) {
 // ==========================================
 // 1. AUTO LESSON PLANNER (DAY-WISE JSON)
 // ==========================================
+function detectInlineMimeType(fileNameOrUrl = '', contentFormat = '') {
+    const lower = `${String(fileNameOrUrl || '')} ${String(contentFormat || '')}`.toLowerCase();
+    if (lower.includes('.png') || lower.includes('image/png')) return 'image/png';
+    if (lower.includes('.jpg') || lower.includes('.jpeg') || lower.includes('image/jpeg')) return 'image/jpeg';
+    if (lower.includes('.webp') || lower.includes('image/webp')) return 'image/webp';
+    return 'application/pdf';
+}
+
 export const generateLessonPlan = async (req, res) => {
     const {
         chapterId,
         durationMinutes = 45,
         userInfo,
         topic,
+        subject = '',
+        classLevel = '',
         noOfPeriods = 5
     } = req.body || {};
 
@@ -318,8 +328,8 @@ export const generateLessonPlan = async (req, res) => {
             FROM sgs_chapter_content c
             LEFT JOIN sgs_file_storage_metadata m 
                 ON CAST(c.chapter_id AS TEXT) = CAST(m.entity_id AS TEXT)
-                OR CAST(c.content_format AS TEXT) = CAST(m.file_id AS TEXT)
             WHERE c.chapter_id = $1
+            ORDER BY m.file_id DESC NULLS LAST
             LIMIT 1
         `, [chapterId]);
 
@@ -330,63 +340,77 @@ export const generateLessonPlan = async (req, res) => {
         const row = result.rows[0];
         const chapter_name = (row.chapter_name || row.content_title || "Chapter").trim();
         const finalTopic = topic && String(topic).trim() !== '' ? String(topic).trim() : chapter_name;
+        const finalSubject = subject && String(subject).trim() !== '' ? String(subject).trim() : 'General';
+        const finalClass = classLevel && String(classLevel).trim() !== '' ? String(classLevel).trim() : 'Not specified';
 
         const textContent = String(row.text_column || row.full_text_content || '').trim();
         const rawFileUrl = row.file_url && String(row.file_url).trim() !== '' ? String(row.file_url).trim() : '';
-        const isPdfFormat =
-            (row.content_format && String(row.content_format).toLowerCase().includes('pdf')) ||
-            Boolean(rawFileUrl);
         const pdfUrl = rawFileUrl ? normalizeStorageUrl(rawFileUrl) : '';
+        const shouldAttachFile = Boolean(rawFileUrl || pdfUrl);
 
         const aiParts = [];
         let contentPrompt = "";
-        let pdfLoaded = false;
+        let fileLoaded = false;
 
-        if ((isPdfFormat || !textContent) && (rawFileUrl || pdfUrl)) {
+        if (shouldAttachFile) {
             try {
-                const pdfBuffer = await fetchStorageBuffer(rawFileUrl || pdfUrl);
+                const fileBuffer = await fetchStorageBuffer(rawFileUrl || pdfUrl);
+                if (!fileBuffer || fileBuffer.length < 32) {
+                    throw new Error("Downloaded file is empty or too small");
+                }
+                const mimeType = detectInlineMimeType(row.file_name || rawFileUrl || pdfUrl, row.content_format);
+                const isPdf = mimeType === 'application/pdf';
+                if (isPdf && fileBuffer.subarray(0, 4).toString('utf8') !== '%PDF') {
+                    throw new Error("File does not have a valid %PDF header");
+                }
 
                 aiParts.push({
                     inlineData: {
-                        data: pdfBuffer.toString('base64'),
-                        mimeType: "application/pdf"
+                        data: fileBuffer.toString('base64'),
+                        mimeType
                     }
                 });
-                contentPrompt = `\nTEXTBOOK CONTENT: (Please refer strictly to the attached PDF document for the chapter text).\n`;
-                pdfLoaded = true;
-            } catch (pdfErr) {
-                console.warn(`⚠️ PDF download failed (${pdfUrl || rawFileUrl}), falling back to text content:`, pdfErr.message);
+                contentPrompt = `\nSOURCE MATERIAL: Refer to the attached file for "${finalTopic}". Ensure every objective, activity, and example matches Subject: "${finalSubject}" and Topic: "${finalTopic}".\n`;
+                fileLoaded = true;
+            } catch (fileErr) {
+                console.warn(`⚠️ Attachment skipped/failed (${pdfUrl || rawFileUrl}), falling back to text content:`, fileErr.message);
             }
         }
 
-        if (!pdfLoaded && textContent) {
+        if (!fileLoaded && textContent) {
             contentPrompt = `\nTEXTBOOK CONTENT:\n"""\n${textContent}\n"""\n`;
-        } else if (!pdfLoaded && !textContent) {
+        } else if (!fileLoaded && !textContent) {
             return res.status(404).json({
-                error: "No chapter content (PDF in sgs_file_storage_metadata or text) found to generate lesson plan."
+                error: "No valid chapter content (readable PDF/image in sgs_file_storage_metadata or text) found to generate lesson plan."
             });
         }
 
         const promptText = `
-You are an expert school teacher. Create a day-wise lesson plan for the chapter "${finalTopic}".
+You are an expert school teacher for Subject: "${finalSubject}" (${finalClass}).
+Create a complete day-wise lesson plan for Subject: "${finalSubject}", Chapter/Topic: "${finalTopic}".
 You have exactly ${periodsCount} days (periods) of ${periodDuration} minutes each to complete this chapter.
 ${contentPrompt}
 CRITICAL INSTRUCTIONS:
 1. Divide the chapter content logically across exactly ${periodsCount} days.
-2. Focus ONLY on the textbook content provided. Do not invent unrelated topics.
-3. You MUST return ONLY a valid JSON object matching the exact structure below. Do not include markdown blocks or plain text.
+2. Keep all content strictly aligned with Subject: "${finalSubject}" and Topic: "${finalTopic}". Do not mix in unrelated subjects or topics.
+3. Every single day MUST fill in ALL 7 fields: "objectives", "outcomes", "methodology", "tlm", "activities", "assessment", and "homework". Never leave any field blank or empty.
+4. You MUST return ONLY a valid JSON object matching the exact structure below. Do not include markdown blocks or plain text.
 
 REQUIRED JSON STRUCTURE:
 {
   "chapter": "${finalTopic}",
+  "subject": "${finalSubject}",
   "total_days": ${periodsCount},
   "days": [
     {
       "day_no": 1,
-      "objectives": "Specific, measurable objective for this day",
-      "activities": "Specific classroom activity",
-      "tlm": "Required teaching learning materials",
-      "homework": "Specific homework assignment"
+      "objectives": "Specific, measurable learning objective for Day 1",
+      "outcomes": "Expected student learning outcome after Day 1",
+      "methodology": "Teaching method used (e.g., interactive explanation, guided practice, discussion)",
+      "tlm": "Required teaching learning materials for Day 1",
+      "activities": "Specific classroom activity for Day 1",
+      "assessment": "How student understanding is assessed on Day 1",
+      "homework": "Specific homework assignment for Day 1"
     }
   ]
 }
@@ -399,11 +423,23 @@ REQUIRED JSON STRUCTURE:
         const rawText = extractAIText(aiResult);
 
         const parsedPlan = parseAIJson(rawText, /\{[\s\S]*\}/, 'lesson plan');
+        const normalizedDays = (Array.isArray(parsedPlan.days) ? parsedPlan.days : []).map((d, idx) => ({
+            day_no: d?.day_no ?? idx + 1,
+            objectives: d?.objectives || `Understand key concepts of ${finalTopic} for Day ${idx + 1}.`,
+            outcomes: d?.outcomes || `Students can explain and apply Day ${idx + 1} concepts of ${finalTopic}.`,
+            methodology: d?.methodology || "Interactive explanation and guided classroom discussion.",
+            tlm: d?.tlm || "Whiteboard/Blackboard, textbook, and topic charts.",
+            activities: d?.activities || `Guided practice and group discussion on ${finalTopic}.`,
+            assessment: d?.assessment || "Oral questioning and quick in-class check.",
+            homework: d?.homework || `Practice exercises related to Day ${idx + 1} of ${finalTopic}.`
+        }));
+
         const structuredPlan = {
             ...parsedPlan,
             chapter: parsedPlan.chapter || finalTopic,
+            subject: parsedPlan.subject || finalSubject,
             total_days: periodsCount,
-            days: Array.isArray(parsedPlan.days) ? parsedPlan.days : []
+            days: normalizedDays
         };
 
         await logAIUsage(
