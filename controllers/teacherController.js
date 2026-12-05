@@ -367,9 +367,8 @@ export const generateLessonPlan = async (req, res) => {
         const chapter_name = (row.chapter_name || row.content_title || "Chapter").trim();
         const finalTopic = topic && String(topic).trim() !== '' ? String(topic).trim() : chapter_name;
         const resolvedSubjectFromDb = row.db_subject_name ? String(row.db_subject_name).trim() : '';
-        const finalSubject = subject && String(subject).trim() !== ''
-            ? String(subject).trim()
-            : (resolvedSubjectFromDb || 'General');
+        const finalSubject = resolvedSubjectFromDb
+    || (subject && String(subject).trim() !== '' ? String(subject).trim() : 'General');
         const finalClass = classLevel && String(classLevel).trim() !== '' ? String(classLevel).trim() : 'Not specified';
         const langConfig = resolveLessonPlanLanguage(finalSubject);
 
