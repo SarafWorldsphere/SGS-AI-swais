@@ -289,16 +289,6 @@ async function getDynamicExamBlueprint(examType, classLevel, subject) {
     return getSchoolBlueprint(examType, classLevel, subject);
 }
 
-// ==========================================
-// 1. AUTO LESSON PLANNER (DAY-WISE JSON)
-// ==========================================
-function detectInlineMimeType(fileNameOrUrl = '', contentFormat = '') {
-    const lower = `${String(fileNameOrUrl || '')} ${String(contentFormat || '')}`.toLowerCase();
-    if (lower.includes('.png') || lower.includes('image/png')) return 'image/png';
-    if (lower.includes('.jpg') || lower.includes('.jpeg') || lower.includes('image/jpeg')) return 'image/jpeg';
-    if (lower.includes('.webp') || lower.includes('image/webp')) return 'image/webp';
-    return 'application/pdf';
-}
 
 // ==========================================
 // 1. AUTO LESSON PLANNER (DAY-WISE JSON)
