@@ -388,7 +388,7 @@ REQUIRED JSON STRUCTURE:
 };
 
 // ==========================================
-// 2. AUTO QUESTION PAPER GENERATOR (MULTI-CHAPTER PDF + DB BLUEPRINT + COMPETITIVE + CLASS TEST)
+// 2. AUTO QUESTION PAPER GENERATOR (MULTI-CHAPTER PDF + REQUEST/DB BLUEPRINT + COMPETITIVE + CLASS TEST)
 // ==========================================
 export const generateQuestionPaper = async (req, res) => {
     try {
@@ -399,6 +399,11 @@ export const generateQuestionPaper = async (req, res) => {
             chapters,
             title = '',
             difficulty = 'Core',
+            difficultyMix = null,
+            blueprint = null,
+            minutes = null,
+            negativeMarking = null,
+            syllabus = '',
             taughtTopics = [],
             examType = 'PT2',
             examCategory = '',
@@ -438,7 +443,18 @@ export const generateQuestionPaper = async (req, res) => {
 
         const validDifficulties = ['Foundational', 'Core', 'Advanced', 'Easy', 'Medium', 'Hard'];
         const validatedDifficulty = validDifficulties.includes(difficulty) ? difficulty : 'Core';
-        const targetMarks = parseInt(totalMarks, 10) || (isClassTest ? 20 : 50);
+
+        // Preserve decimal totalMarks (e.g., 12.5) without truncating via parseInt
+        const parsedMarks = Number(totalMarks);
+        const defaultMarks = isClassTest ? 20 : 50;
+        const targetMarks = Number.isFinite(parsedMarks) && parsedMarks > 0
+            ? Math.round(parsedMarks * 100) / 100
+            : defaultMarks;
+
+        const parsedMinutes = minutes !== null && minutes !== undefined && minutes !== ''
+            ? Number(minutes)
+            : null;
+        const durationMinutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? parsedMinutes : null;
 
         // Fetch all selected chapters and their PDF URLs from sgs_file_storage_metadata
         let chapterRows = [];
@@ -537,31 +553,61 @@ export const generateQuestionPaper = async (req, res) => {
             ? `CRITICAL MULTI-CHAPTER DISTRIBUTION: You have been given ${uniqueChapters.length} chapters (${chapterNames.map((n, i) => `Chapter ${i + 1}: "${n}"`).join('; ')}). You MUST distribute questions and marks EVENLY across ALL ${uniqueChapters.length} chapters (~${Math.round(100 / uniqueChapters.length)}% weightage per chapter). Do NOT cluster questions only from the first chapter.`
             : '';
 
-        const matchedBlueprint = await getDynamicExamBlueprint(examType, classLevel, subject);
+        // Prioritize explicit blueprint sent in request body; fall back to DB/hardcoded patterns only when omitted
+        const hasRequestBlueprint =
+            blueprint !== null &&
+            blueprint !== undefined &&
+            !(typeof blueprint === 'string' && blueprint.trim() === '') &&
+            !(Array.isArray(blueprint) && blueprint.length === 0) &&
+            !(typeof blueprint === 'object' && !Array.isArray(blueprint) && Object.keys(blueprint).length === 0);
+
+        const requestBlueprintText = hasRequestBlueprint
+            ? (typeof blueprint === 'string' ? blueprint.trim() : JSON.stringify(blueprint, null, 2))
+            : null;
+
+        const matchedBlueprint = requestBlueprintText || await getDynamicExamBlueprint(examType, classLevel, subject);
+
+        const difficultyMixText = difficultyMix
+            ? (typeof difficultyMix === 'string' ? difficultyMix : JSON.stringify(difficultyMix))
+            : null;
+
+        const negativeMarkingText = negativeMarking !== null && negativeMarking !== undefined && negativeMarking !== ''
+            ? (typeof negativeMarking === 'string' ? negativeMarking : JSON.stringify(negativeMarking))
+            : null;
+
         let patternInstruction = "";
 
-        if (isCompetitive) {
+        if (requestBlueprintText) {
+            patternInstruction = `
+CRITICAL TEACHER-CONFIGURED BLUEPRINT (HIGHEST PRIORITY):
+- Follow this exact blueprint strictly—do NOT substitute a different question type breakdown:
+"""
+${requestBlueprintText}
+"""
+- Generate the exact question types, counts, and mark allocations specified above.
+- Every question type requested in the blueprint (such as MCQ, Fill in the Blanks, True/False, Short Answer, Long Answer, etc.) MUST appear with complete question text and answers.`;
+        } else if (isCompetitive) {
             patternInstruction = `
 CRITICAL COMPETITIVE EXAM PATTERN (${examType}):
 - Do NOT use the school PT descriptive pattern.
 - Follow the Competitive Exam Pattern strictly: ${matchedBlueprint}
 - Generate ONLY Multiple Choice Questions (MCQs) with 4 distinct options ("options": ["A", "B", "C", "D"]).
 - Include conceptual, analytical, and numerical application questions appropriate for ${classLevel}.
-- Every question must carry equal marks adding up to ${targetMarks} total marks.`;
+- Every question must carry marks adding up to ${targetMarks} total marks.`;
         } else if (isClassTest) {
             patternInstruction = `
 CLASS TEST PATTERN (${targetMarks} Marks):
 - Title: "${title || chapterTitleDisplay}"
 - Create a concise Class Test totaling EXACTLY ${targetMarks} marks:
-  - Section A: Multiple Choice Questions (MCQs) [5 x 1M = 5 Marks]
-  - Section B: Very Short Answer Questions [5 x 1M = 5 Marks]
-  - Section C: Short Answer Questions [3 x 2M = 6 Marks]
-  - Section D: Long / Analytical Question [1 x 4M = 4 Marks]
-  (Scale question counts proportionally if Target Total Marks is ${targetMarks} instead of 20).`;
+  - Section A: Multiple Choice Questions (MCQs)
+  - Section B: Very Short Answer Questions
+  - Section C: Short Answer Questions
+  - Section D: Long / Analytical Question
+  (Scale question counts and marks so the sum equals ${targetMarks}).`;
         } else if (matchedBlueprint) {
             patternInstruction = `
 CRITICAL OFFICIAL SCHOOL EXAM BLUEPRINT:
-- Model this paper strictly according to the school pattern for ${classLevel} ${subject} (${examType}):
+- Model this paper strictly according to the blueprint for ${classLevel} ${subject} (${examType}):
 """
 ${matchedBlueprint}
 """
@@ -573,6 +619,12 @@ ${matchedBlueprint}
                 : `Generate a balanced mix of MCQs, Short Answer, and Long Answer questions totaling ${targetMarks} marks.`;
         }
 
+        const extraConstraints = [
+            durationMinutes ? `Exam Duration: ${durationMinutes} minutes.` : '',
+            difficultyMixText ? `Difficulty Mix Requirement: ${difficultyMixText}. Distribute question difficulties to match this mix.` : '',
+            negativeMarkingText ? `Negative Marking Policy: ${negativeMarkingText}. Reflect this clearly in instructions/marking notes where applicable.` : ''
+        ].filter(Boolean).join('\n');
+
         const promptText = `
 You are an expert exam paper setter for SMT. GODAVARI DEVI SARAF SENIOR SECONDARY SCHOOL.
 Generate a complete, ready-to-print Question Paper.
@@ -581,11 +633,12 @@ EXAM DETAILS:
 Title: ${title || `${examType} - ${subject}`}
 Class: ${classLevel}
 Subject: ${subject}
+${syllabus ? `Syllabus / Board: ${syllabus}` : ''}
 Chapters Covered: ${chapterTitleDisplay}
 Exam Type: ${examType}
 Difficulty Tier: ${validatedDifficulty}
 Target Total Marks: ${targetMarks}
-
+${extraConstraints ? `\nADDITIONAL CONFIGURATION:\n${extraConstraints}\n` : ''}
 ${combinedTextPrompt ? `SOURCE CONTENT:\n${combinedTextPrompt}` : ''}
 
 STRICT QUALITY & FORMATTING RULES:
@@ -593,8 +646,8 @@ STRICT QUALITY & FORMATTING RULES:
 2. ${multiChapterDistributionRule}
 3. ${patternInstruction}
 4. DIRECT PHRASING ONLY: Frame every question as a direct, standalone exam question. NEVER use phrases like "According to the textbook", "Based on the provided text", "In the given PDF", "As mentioned in the chapter", or "According to the passage".
-5. COMPLETE GENERATION: Every single question in the paper MUST be fully written by you with complete question text, options (for MCQs), and a complete answer key. NEVER leave any question blank or with placeholders like "Not Generated by AI Yet" or "Write it myself".
-6. EXACT MARKS: The sum of "marks" across all questions MUST equal ${targetMarks}.
+5. COMPLETE GENERATION: Every single question in the paper MUST be fully written by you with complete question text, options (for MCQs), and a complete answer key. NEVER leave any question blank, empty, or with placeholders like "Not Generated by AI Yet" or "Write it myself".
+6. EXACT MARKS: The sum of "marks" across all questions MUST equal ${targetMarks} (decimal marks such as 0.5, 1.5, or 2.5 are allowed if needed to reach ${targetMarks} exact).
 7. Return STRICTLY a valid JSON array of question objects. Do not wrap in markdown backticks.
 
 REQUIRED JSON ARRAY SCHEMA:
@@ -633,6 +686,7 @@ REQUIRED JSON ARRAY SCHEMA:
             const qText = (q.question || q.questionText || q.text || '').trim()
                 .replace(/^(according to the textbook,?\s*|based on the (provided )?(text|chapter|pdf),?\s*)/i, '');
             const formattedText = qText ? qText.charAt(0).toUpperCase() + qText.slice(1) : `Question ${idx + 1}`;
+            const parsedQMarks = Number(q.marks);
 
             return {
                 id: q.id || idx + 1,
@@ -646,7 +700,7 @@ REQUIRED JSON ARRAY SCHEMA:
                 options: Array.isArray(q.options) ? q.options : null,
                 answer: q.answer || q.correctAnswer || "",
                 correctAnswer: q.answer || q.correctAnswer || "",
-                marks: Number(q.marks) || 1,
+                marks: Number.isFinite(parsedQMarks) ? Math.round(parsedQMarks * 100) / 100 : 1,
                 difficulty: q.difficulty || validatedDifficulty,
                 isGenerated: true,
                 status: "generated"
@@ -666,7 +720,11 @@ REQUIRED JSON ARRAY SCHEMA:
             examType,
             classLevel,
             subject,
+            ...(syllabus ? { syllabus } : {}),
             totalMarks: targetMarks,
+            ...(durationMinutes !== null ? { minutes: durationMinutes } : {}),
+            ...(negativeMarkingText !== null ? { negativeMarking } : {}),
+            ...(difficultyMix !== null ? { difficultyMix } : {}),
             chapters: chapterNames,
             questions: structuredQuestions
         });
