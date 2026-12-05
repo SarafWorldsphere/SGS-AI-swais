@@ -300,6 +300,37 @@ function detectInlineMimeType(fileNameOrUrl = '', contentFormat = '') {
     return 'application/pdf';
 }
 
+// ==========================================
+// 1. AUTO LESSON PLANNER (DAY-WISE JSON)
+// ==========================================
+function detectInlineMimeType(fileNameOrUrl = '', contentFormat = '') {
+    const lower = `${String(fileNameOrUrl || '')} ${String(contentFormat || '')}`.toLowerCase();
+    if (lower.includes('.png') || lower.includes('image/png')) return 'image/png';
+    if (lower.includes('.jpg') || lower.includes('.jpeg') || lower.includes('image/jpeg')) return 'image/jpeg';
+    if (lower.includes('.webp') || lower.includes('image/webp')) return 'image/webp';
+    return 'application/pdf';
+}
+
+function resolveLessonPlanLanguage(subject = '') {
+    const normalized = String(subject || '').trim().toLowerCase();
+    if (normalized.includes('telugu')) {
+        return {
+            languageName: 'Telugu',
+            instruction: 'Write ALL lesson plan field values (objectives, outcomes, methodology, tlm, activities, assessment, homework) in Telugu (తెలుగు script).'
+        };
+    }
+    if (normalized.includes('hindi')) {
+        return {
+            languageName: 'Hindi',
+            instruction: 'Write ALL lesson plan field values (objectives, outcomes, methodology, tlm, activities, assessment, homework) in Hindi (हिन्दी / Devanagari script).'
+        };
+    }
+    return {
+        languageName: 'English',
+        instruction: 'Write ALL lesson plan field values (objectives, outcomes, methodology, tlm, activities, assessment, homework) in English.'
+    };
+}
+
 export const generateLessonPlan = async (req, res) => {
     const {
         chapterId,
@@ -324,10 +355,15 @@ export const generateLessonPlan = async (req, res) => {
             SELECT 
                 c.*, 
                 m.file_url,
-                m.file_name
+                m.file_name,
+                sm.subject_name AS db_subject_name
             FROM sgs_chapter_content c
+            LEFT JOIN sgs_chapter_master cm
+                ON CAST(c.chapter_id AS TEXT) = CAST(cm.chapter_id AS TEXT)
             LEFT JOIN sgs_file_storage_metadata m 
                 ON CAST(c.chapter_id AS TEXT) = CAST(m.entity_id AS TEXT)
+            LEFT JOIN sgs_subject_master sm
+                ON CAST(COALESCE(c.subject_id, cm.subject_id) AS TEXT) = CAST(sm.subject_id AS TEXT)
             WHERE c.chapter_id = $1
             ORDER BY m.file_id DESC NULLS LAST
             LIMIT 1
@@ -340,8 +376,12 @@ export const generateLessonPlan = async (req, res) => {
         const row = result.rows[0];
         const chapter_name = (row.chapter_name || row.content_title || "Chapter").trim();
         const finalTopic = topic && String(topic).trim() !== '' ? String(topic).trim() : chapter_name;
-        const finalSubject = subject && String(subject).trim() !== '' ? String(subject).trim() : 'General';
+        const resolvedSubjectFromDb = row.db_subject_name ? String(row.db_subject_name).trim() : '';
+        const finalSubject = subject && String(subject).trim() !== ''
+            ? String(subject).trim()
+            : (resolvedSubjectFromDb || 'General');
         const finalClass = classLevel && String(classLevel).trim() !== '' ? String(classLevel).trim() : 'Not specified';
+        const langConfig = resolveLessonPlanLanguage(finalSubject);
 
         const textContent = String(row.text_column || row.full_text_content || '').trim();
         const rawFileUrl = row.file_url && String(row.file_url).trim() !== '' ? String(row.file_url).trim() : '';
@@ -393,24 +433,26 @@ ${contentPrompt}
 CRITICAL INSTRUCTIONS:
 1. Divide the chapter content logically across exactly ${periodsCount} days.
 2. Keep all content strictly aligned with Subject: "${finalSubject}" and Topic: "${finalTopic}". Do not mix in unrelated subjects or topics.
-3. Every single day MUST fill in ALL 7 fields: "objectives", "outcomes", "methodology", "tlm", "activities", "assessment", and "homework". Never leave any field blank or empty.
-4. You MUST return ONLY a valid JSON object matching the exact structure below. Do not include markdown blocks or plain text.
+3. LANGUAGE REQUIREMENT: ${langConfig.instruction}
+4. Every single day MUST fill in ALL 7 fields: "objectives", "outcomes", "methodology", "tlm", "activities", "assessment", and "homework". Never leave any field blank or empty.
+5. You MUST return ONLY a valid JSON object matching the exact structure below. Do not include markdown blocks or plain text.
 
 REQUIRED JSON STRUCTURE:
 {
   "chapter": "${finalTopic}",
   "subject": "${finalSubject}",
+  "language": "${langConfig.languageName}",
   "total_days": ${periodsCount},
   "days": [
     {
       "day_no": 1,
-      "objectives": "Specific, measurable learning objective for Day 1",
-      "outcomes": "Expected student learning outcome after Day 1",
-      "methodology": "Teaching method used (e.g., interactive explanation, guided practice, discussion)",
-      "tlm": "Required teaching learning materials for Day 1",
-      "activities": "Specific classroom activity for Day 1",
-      "assessment": "How student understanding is assessed on Day 1",
-      "homework": "Specific homework assignment for Day 1"
+      "objectives": "Specific, measurable learning objective for Day 1 in ${langConfig.languageName}",
+      "outcomes": "Expected student learning outcome after Day 1 in ${langConfig.languageName}",
+      "methodology": "Teaching method used for Day 1 in ${langConfig.languageName}",
+      "tlm": "Required teaching learning materials for Day 1 in ${langConfig.languageName}",
+      "activities": "Specific classroom activity for Day 1 in ${langConfig.languageName}",
+      "assessment": "How student understanding is assessed on Day 1 in ${langConfig.languageName}",
+      "homework": "Specific homework assignment for Day 1 in ${langConfig.languageName}"
     }
   ]
 }
@@ -425,19 +467,20 @@ REQUIRED JSON STRUCTURE:
         const parsedPlan = parseAIJson(rawText, /\{[\s\S]*\}/, 'lesson plan');
         const normalizedDays = (Array.isArray(parsedPlan.days) ? parsedPlan.days : []).map((d, idx) => ({
             day_no: d?.day_no ?? idx + 1,
-            objectives: d?.objectives || `Understand key concepts of ${finalTopic} for Day ${idx + 1}.`,
-            outcomes: d?.outcomes || `Students can explain and apply Day ${idx + 1} concepts of ${finalTopic}.`,
-            methodology: d?.methodology || "Interactive explanation and guided classroom discussion.",
-            tlm: d?.tlm || "Whiteboard/Blackboard, textbook, and topic charts.",
-            activities: d?.activities || `Guided practice and group discussion on ${finalTopic}.`,
-            assessment: d?.assessment || "Oral questioning and quick in-class check.",
-            homework: d?.homework || `Practice exercises related to Day ${idx + 1} of ${finalTopic}.`
+            objectives: d?.objectives || `Day ${idx + 1} - ${finalTopic}`,
+            outcomes: d?.outcomes || `Day ${idx + 1} - ${finalTopic}`,
+            methodology: d?.methodology || `Day ${idx + 1} - ${finalTopic}`,
+            tlm: d?.tlm || `Day ${idx + 1} - ${finalTopic}`,
+            activities: d?.activities || `Day ${idx + 1} - ${finalTopic}`,
+            assessment: d?.assessment || `Day ${idx + 1} - ${finalTopic}`,
+            homework: d?.homework || `Day ${idx + 1} - ${finalTopic}`
         }));
 
         const structuredPlan = {
             ...parsedPlan,
             chapter: parsedPlan.chapter || finalTopic,
             subject: parsedPlan.subject || finalSubject,
+            language: langConfig.languageName,
             total_days: periodsCount,
             days: normalizedDays
         };
