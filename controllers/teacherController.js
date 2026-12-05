@@ -3,6 +3,38 @@ import model from '../config/aiConfig.js';
 import { logAIUsage } from '../utils/aiTracker.js';
 import textToSpeech from '@google-cloud/text-to-speech';
 import axios from 'axios';
+import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
+
+const s3Client = new S3Client({
+    region: process.env.AWS_REGION || 'ap-south-2',
+    ...(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
+        ? {
+              credentials: {
+                  accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+                  secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY
+              }
+          }
+        : {})
+});
+
+async function fetchStorageBuffer(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    if (trimmed.startsWith('s3://')) {
+        const withoutProto = trimmed.slice(5);
+        const slashIdx = withoutProto.indexOf('/');
+        if (slashIdx === -1) throw new Error(`Invalid S3 URI: ${trimmed}`);
+        const Bucket = withoutProto.slice(0, slashIdx);
+        const Key = withoutProto.slice(slashIdx + 1);
+        const out = await s3Client.send(new GetObjectCommand({ Bucket, Key }));
+        const bytes = await out.Body.transformToByteArray();
+        return Buffer.from(bytes);
+    }
+    const res = await axios.get(normalizeStorageUrl(trimmed), {
+        responseType: 'arraybuffer',
+        timeout: 30000
+    });
+    return Buffer.from(res.data);
+}
 
 // Google Cloud TTS Client Initialize using your API KEY from .env
 const ttsClient = new textToSpeech.TextToSpeechClient({
@@ -310,23 +342,20 @@ export const generateLessonPlan = async (req, res) => {
         let contentPrompt = "";
         let pdfLoaded = false;
 
-        if ((isPdfFormat || !textContent) && pdfUrl) {
+        if ((isPdfFormat || !textContent) && (rawFileUrl || pdfUrl)) {
             try {
-                const pdfResponse = await axios.get(pdfUrl, {
-                    responseType: 'arraybuffer',
-                    timeout: 30000
-                });
+                const pdfBuffer = await fetchStorageBuffer(rawFileUrl || pdfUrl);
 
                 aiParts.push({
                     inlineData: {
-                        data: Buffer.from(pdfResponse.data).toString('base64'),
+                        data: pdfBuffer.toString('base64'),
                         mimeType: "application/pdf"
                     }
                 });
                 contentPrompt = `\nTEXTBOOK CONTENT: (Please refer strictly to the attached PDF document for the chapter text).\n`;
                 pdfLoaded = true;
             } catch (pdfErr) {
-                console.warn(`⚠️ PDF download failed (${pdfUrl}), falling back to text content:`, pdfErr.message);
+                console.warn(`⚠️ PDF download failed (${pdfUrl || rawFileUrl}), falling back to text content:`, pdfErr.message);
             }
         }
 
@@ -525,36 +554,38 @@ export const generateQuestionPaper = async (req, res) => {
         let aiParts = [];
         let combinedTextPrompt = "";
         const chapterNames = [];
+        const MAX_CHAPTER_CHARS = 12000;
 
         for (const ch of uniqueChapters) {
             const chName = ch.chapter_name || ch.content_title || `Chapter ${ch.chapter_id}`;
             chapterNames.push(chName);
 
-            const textContent = (ch.text_column || ch.full_text_content || '').trim();
-            const isPdf = (ch.content_format && String(ch.content_format).toLowerCase().includes('pdf')) || Boolean(ch.file_url);
-            const pdfUrl = normalizeStorageUrl(ch.file_url);
+            const textContent = String(ch.text_column || ch.full_text_content || '').trim();
+            const rawFileUrl = ch.file_url && String(ch.file_url).trim() !== '' ? String(ch.file_url).trim() : '';
+            const isPdf = (ch.content_format && String(ch.content_format).toLowerCase().includes('pdf')) || Boolean(rawFileUrl);
+            const pdfUrl = rawFileUrl ? normalizeStorageUrl(rawFileUrl) : '';
 
-            if ((isPdf || !textContent) && pdfUrl) {
+            if ((isPdf || !textContent) && (rawFileUrl || pdfUrl)) {
                 try {
-                    const pdfResponse = await axios.get(pdfUrl, {
-                        responseType: 'arraybuffer',
-                        timeout: 30000
-                    });
+                    const pdfBuffer = await fetchStorageBuffer(rawFileUrl || pdfUrl);
                     aiParts.push({
                         inlineData: {
-                            data: Buffer.from(pdfResponse.data).toString('base64'),
+                            data: pdfBuffer.toString('base64'),
                             mimeType: "application/pdf"
                         }
                     });
                     combinedTextPrompt += `\n--- CHAPTER: "${chName}" (Refer to attached PDF document for "${chName}") ---\n`;
                     continue;
                 } catch (pdfErr) {
-                    console.warn(`⚠️ Failed to download PDF for chapter ${ch.chapter_id} (${pdfUrl}), falling back to text:`, pdfErr.message);
+                    console.warn(`⚠️ Failed to download PDF for chapter ${ch.chapter_id} (${pdfUrl || rawFileUrl}), falling back to text:`, pdfErr.message);
                 }
             }
 
             if (textContent) {
-                combinedTextPrompt += `\n--- CHAPTER: "${chName}" ---\n"""\n${textContent}\n"""\n`;
+                const boundedText = textContent.length > MAX_CHAPTER_CHARS
+                    ? `${textContent.slice(0, MAX_CHAPTER_CHARS)}\n...[truncated for faster exam generation]`
+                    : textContent;
+                combinedTextPrompt += `\n--- CHAPTER: "${chName}" ---\n"""\n${boundedText}\n"""\n`;
             }
         }
 
@@ -1034,6 +1065,10 @@ export const generateCompetitiveContent = async (req, res) => {
             ? `CRITICAL: You MUST ONLY generate content/questions from the following taught topics: ${taughtTopics.join(', ')}. DO NOT include concepts from any other part of the syllabus.`
             : `Generate content/questions covering the standard syllabus for "${topic}".`;
 
+        const solutionGuidance = questionCount >= 50
+            ? "Concise 1-2 line solution using ONLY Class logic."
+            : `Step-by-step explanation using ONLY Class ${classLevel} logic.`;
+
         const classGuardrail = `
 🚨 CRITICAL AGE, SYLLABUS & BLUEPRINT CONSTRAINT 🚨
 Target Exam: ${examTarget}
@@ -1063,7 +1098,7 @@ Generate EXACTLY ${questionCount} multiple-choice questions for ${subject} on "$
 
 ${classGuardrail}
 
-🚨 Return ONLY valid JSON matching this exact structure. Do NOT use markdown code blocks (\`\`\`json).
+🚨 Return ONLY valid JSON matching this exact structure. Do NOT use markdown code blocks (\`\`\`json). Avoid unescaped backslashes inside strings.
 {
   "exam": "${examTarget}",
   "subject": "${subject}",
@@ -1079,7 +1114,7 @@ ${classGuardrail}
       "correctAnswer": "Exact text of the correct option",
       "marks": 1,
       "difficulty": "${validatedDifficulty}",
-      "detailedSolution": "Step-by-step explanation using ONLY Class ${classLevel} logic."
+      "detailedSolution": "${solutionGuidance}"
     }
   ]
 }
