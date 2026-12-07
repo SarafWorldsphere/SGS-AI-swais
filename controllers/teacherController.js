@@ -98,9 +98,9 @@ const normalizeMatchingFields = (q) => {
 
     // Fallback: parse Column A and Column B from question text if AI embedded them in plain text
     const rawQText = String(q.question || q.questionText || q.text || '');
-    if (colA.length === 0 && colB.length === 0 && /column\s*a/i.test(rawQText) && /column\s*b/i.test(rawQText)) {
-        const colASection = rawQText.split(/column\s*a\s*:?/i)[1]?.split(/column\s*b\s*:?/i)[0] || '';
-        const colBSection = rawQText.split(/column\s*b\s*:?/i)[1] || '';
+    if (colA.length === 0 && colB.length === 0 && /column\s*a\s*:/i.test(rawQText) && /column\s*b\s*:/i.test(rawQText)) {
+        const colASection = rawQText.split(/column\s*a\s*:/i)[1]?.split(/column\s*b\s*:/i)[0] || '';
+        const colBSection = rawQText.split(/column\s*b\s*:/i)[1] || '';
 
         colA = colASection
             .split('\n')
@@ -154,7 +154,6 @@ const normalizeMatchingFields = (q) => {
 
     if (isStrictlyInLine) {
         const n = colB.length;
-        // Deterministic derangement shift (e.g. [1, 3, 4, 0, 2] for 5 items)
         const perm = Array.from({ length: n }, (_, i) => (i * 2 + 1) % n);
         if (new Set(perm).size === n && perm.every((v, i) => v !== i)) {
             colB = perm.map((oldIdx) => colB[oldIdx]);
@@ -172,9 +171,13 @@ const normalizeMatchingFields = (q) => {
             ? pairs.map(([aIdx, bIdx]) => `${aIdx + 1}-${letters[bIdx] || bIdx + 1}`).join(', ')
             : '';
 
-    const cleanPromptLine = /column\s*a/i.test(rawQText)
-        ? (rawQText.split(/column\s*a\s*:?/i)[0].replace(/[:\s]+$/, '').trim() || 'Match the following:')
-        : (rawQText.trim() || 'Match the following:');
+    const trimmedInputPrompt = rawQText.trim();
+    const hasEmbeddedColumnBlock = /column\s*a\s*:/i.test(trimmedInputPrompt);
+    const cleanPromptLine = !trimmedInputPrompt
+        ? 'Match the following:'
+        : hasEmbeddedColumnBlock
+          ? (trimmedInputPrompt.split(/column\s*a\s*:/i)[0].replace(/[:\s]+$/, '').trim() || 'Match the following:')
+          : (trimmedInputPrompt.length > 120 ? 'Match the following:' : trimmedInputPrompt);
 
     return {
         column_a: colA,
