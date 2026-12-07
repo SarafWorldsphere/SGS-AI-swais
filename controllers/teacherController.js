@@ -289,18 +289,93 @@ async function getDynamicExamBlueprint(examType, classLevel, subject) {
     return getSchoolBlueprint(examType, classLevel, subject);
 }
 
+// Helper: Fetch chapter rows with ONLY active textbook/PDF study material attachments
+async function fetchChaptersWithValidPdf(parsedChapterIds) {
+    if (!Array.isArray(parsedChapterIds) || parsedChapterIds.length === 0) return [];
+    const dbRes = await pool.query(`
+        SELECT 
+            c.*, 
+            m.file_url,
+            m.file_name,
+            m.is_textbook
+        FROM sgs_chapter_content c
+        LEFT JOIN LATERAL (
+            SELECT m2.file_url, m2.file_name, m2.is_textbook, m2.file_id
+            FROM sgs_file_storage_metadata m2
+            WHERE (
+                CAST(c.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
+                OR CAST(c.content_format AS TEXT) = CAST(m2.file_id AS TEXT)
+            )
+              AND COALESCE(m2.entity_type, 'CHAPTER_STUDY_MATERIAL') = 'CHAPTER_STUDY_MATERIAL'
+              AND COALESCE(m2.record_status, 'Active') = 'Active'
+              AND (COALESCE(m2.is_textbook, false) = true OR COALESCE(m2.file_name, '') ILIKE '%.pdf')
+            ORDER BY COALESCE(m2.is_textbook, false) DESC, m2.file_id DESC
+            LIMIT 1
+        ) m ON TRUE
+        WHERE c.chapter_id = ANY($1::int[])
+        ORDER BY c.chapter_id ASC
+    `, [parsedChapterIds]);
+    return dbRes.rows;
+}
+
+// Helper: Attach valid PDF if available & %PDF verified, otherwise fall back cleanly to full_text_content/text_column
+async function buildChapterAiParts(chapters, maxCharsPerChapter = 12000) {
+    const aiParts = [];
+    let combinedTextPrompt = "";
+    const chapterNames = [];
+
+    for (const ch of chapters) {
+        const chName = (ch.chapter_name || ch.content_title || `Chapter ${ch.chapter_id}`).trim();
+        chapterNames.push(chName);
+
+        const textContent = String(ch.full_text_content || ch.text_column || '').trim();
+        const rawFileUrl = ch.file_url && String(ch.file_url).trim() !== '' ? String(ch.file_url).trim() : '';
+        const pdfUrl = rawFileUrl ? normalizeStorageUrl(rawFileUrl) : '';
+        const isValidPdfCandidate = Boolean(rawFileUrl) && (
+            Boolean(ch.is_textbook) ||
+            String(ch.file_name || '').toLowerCase().endsWith('.pdf') ||
+            String(rawFileUrl).toLowerCase().includes('.pdf')
+        );
+
+        let pdfLoaded = false;
+        if (isValidPdfCandidate && (rawFileUrl || pdfUrl)) {
+            try {
+                const pdfBuffer = await fetchStorageBuffer(rawFileUrl || pdfUrl);
+                if (!pdfBuffer || pdfBuffer.length < 32) {
+                    throw new Error("Downloaded PDF is empty or too small");
+                }
+                if (pdfBuffer.subarray(0, 4).toString('utf8') !== '%PDF') {
+                    throw new Error("File does not have a valid %PDF header");
+                }
+
+                aiParts.push({
+                    inlineData: {
+                        data: pdfBuffer.toString('base64'),
+                        mimeType: "application/pdf"
+                    }
+                });
+                combinedTextPrompt += `\n--- CHAPTER: "${chName}" (Refer to attached PDF document for "${chName}") ---\n`;
+                pdfLoaded = true;
+            } catch (pdfErr) {
+                console.warn(`⚠️ PDF skipped/failed for chapter ${ch.chapter_id} (${pdfUrl || rawFileUrl}), falling back to text:`, pdfErr.message);
+            }
+        }
+
+        if (!pdfLoaded && textContent) {
+            const boundedText = maxCharsPerChapter && textContent.length > maxCharsPerChapter
+                ? `${textContent.slice(0, maxCharsPerChapter)}\n...[truncated for faster generation]`
+                : textContent;
+            combinedTextPrompt += `\n--- CHAPTER: "${chName}" ---\n"""\n${boundedText}\n"""\n`;
+        }
+    }
+
+    return { aiParts, combinedTextPrompt, chapterNames };
+}
+
 
 // ==========================================
 // 1. AUTO LESSON PLANNER (DAY-WISE JSON)
 // ==========================================
-function detectInlineMimeType(fileNameOrUrl = '', contentFormat = '') {
-    const lower = `${String(fileNameOrUrl || '')} ${String(contentFormat || '')}`.toLowerCase();
-    if (lower.includes('.png') || lower.includes('image/png')) return 'image/png';
-    if (lower.includes('.jpg') || lower.includes('.jpeg') || lower.includes('image/jpeg')) return 'image/jpeg';
-    if (lower.includes('.webp') || lower.includes('image/webp')) return 'image/webp';
-    return 'application/pdf';
-}
-
 function resolveLessonPlanLanguage(subject = '') {
     const normalized = String(subject || '').trim().toLowerCase();
     if (normalized.includes('telugu')) {
@@ -346,16 +421,27 @@ export const generateLessonPlan = async (req, res) => {
                 c.*, 
                 m.file_url,
                 m.file_name,
+                m.is_textbook,
                 sm.subject_name AS db_subject_name
             FROM sgs_chapter_content c
             LEFT JOIN sgs_chapter_master cm
                 ON CAST(c.chapter_id AS TEXT) = CAST(cm.chapter_id AS TEXT)
-            LEFT JOIN sgs_file_storage_metadata m 
-                ON CAST(c.chapter_id AS TEXT) = CAST(m.entity_id AS TEXT)
+            LEFT JOIN LATERAL (
+                SELECT m2.file_url, m2.file_name, m2.is_textbook, m2.file_id
+                FROM sgs_file_storage_metadata m2
+                WHERE (
+                    CAST(c.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
+                    OR CAST(c.content_format AS TEXT) = CAST(m2.file_id AS TEXT)
+                )
+                  AND COALESCE(m2.entity_type, 'CHAPTER_STUDY_MATERIAL') = 'CHAPTER_STUDY_MATERIAL'
+                  AND COALESCE(m2.record_status, 'Active') = 'Active'
+                  AND (COALESCE(m2.is_textbook, false) = true OR COALESCE(m2.file_name, '') ILIKE '%.pdf')
+                ORDER BY COALESCE(m2.is_textbook, false) DESC, m2.file_id DESC
+                LIMIT 1
+            ) m ON TRUE
             LEFT JOIN sgs_subject_master sm
                 ON CAST(COALESCE(c.subject_id, cm.subject_id) AS TEXT) = CAST(sm.subject_id AS TEXT)
             WHERE c.chapter_id = $1
-            ORDER BY m.file_id DESC NULLS LAST
             LIMIT 1
         `, [chapterId]);
 
@@ -368,51 +454,20 @@ export const generateLessonPlan = async (req, res) => {
         const finalTopic = topic && String(topic).trim() !== '' ? String(topic).trim() : chapter_name;
         const resolvedSubjectFromDb = row.db_subject_name ? String(row.db_subject_name).trim() : '';
         const finalSubject = resolvedSubjectFromDb
-    || (subject && String(subject).trim() !== '' ? String(subject).trim() : 'General');
+            || (subject && String(subject).trim() !== '' ? String(subject).trim() : 'General');
         const finalClass = classLevel && String(classLevel).trim() !== '' ? String(classLevel).trim() : 'Not specified';
         const langConfig = resolveLessonPlanLanguage(finalSubject);
 
-        const textContent = String(row.text_column || row.full_text_content || '').trim();
-        const rawFileUrl = row.file_url && String(row.file_url).trim() !== '' ? String(row.file_url).trim() : '';
-        const pdfUrl = rawFileUrl ? normalizeStorageUrl(rawFileUrl) : '';
-        const shouldAttachFile = Boolean(rawFileUrl || pdfUrl);
-
-        const aiParts = [];
-        let contentPrompt = "";
-        let fileLoaded = false;
-
-        if (shouldAttachFile) {
-            try {
-                const fileBuffer = await fetchStorageBuffer(rawFileUrl || pdfUrl);
-                if (!fileBuffer || fileBuffer.length < 32) {
-                    throw new Error("Downloaded file is empty or too small");
-                }
-                const mimeType = detectInlineMimeType(row.file_name || rawFileUrl || pdfUrl, row.content_format);
-                const isPdf = mimeType === 'application/pdf';
-                if (isPdf && fileBuffer.subarray(0, 4).toString('utf8') !== '%PDF') {
-                    throw new Error("File does not have a valid %PDF header");
-                }
-
-                aiParts.push({
-                    inlineData: {
-                        data: fileBuffer.toString('base64'),
-                        mimeType
-                    }
-                });
-                contentPrompt = `\nSOURCE MATERIAL: Refer to the attached file for "${finalTopic}". Ensure every objective, activity, and example matches Subject: "${finalSubject}" and Topic: "${finalTopic}".\n`;
-                fileLoaded = true;
-            } catch (fileErr) {
-                console.warn(`⚠️ Attachment skipped/failed (${pdfUrl || rawFileUrl}), falling back to text content:`, fileErr.message);
-            }
-        }
-
-        if (!fileLoaded && textContent) {
-            contentPrompt = `\nTEXTBOOK CONTENT:\n"""\n${textContent}\n"""\n`;
-        } else if (!fileLoaded && !textContent) {
+        const { aiParts, combinedTextPrompt } = await buildChapterAiParts([row], 0);
+        if (aiParts.length === 0 && !combinedTextPrompt.trim()) {
             return res.status(404).json({
-                error: "No valid chapter content (readable PDF/image in sgs_file_storage_metadata or text) found to generate lesson plan."
+                error: "No valid chapter content (readable PDF in sgs_file_storage_metadata or text) found to generate lesson plan."
             });
         }
+
+        const contentPrompt = aiParts.length > 0
+            ? `\nSOURCE MATERIAL: Refer to the attached PDF for "${finalTopic}". Ensure every objective, activity, and example matches Subject: "${finalSubject}" and Topic: "${finalTopic}".\n`
+            : `\nTEXTBOOK CONTENT:${combinedTextPrompt}`;
 
         const promptText = `
 You are an expert school teacher for Subject: "${finalSubject}" (${finalClass}).
@@ -570,33 +625,32 @@ export const generateQuestionPaper = async (req, res) => {
             : null;
         const durationMinutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? parsedMinutes : null;
 
-        // Fetch all selected chapters and their PDF URLs from sgs_file_storage_metadata
+        // Fetch selected chapters and ONLY active textbook/PDF attachments (falling back to full_text_content)
         let chapterRows = [];
         if (parsedChapterIds.length > 0) {
-            const dbRes = await pool.query(`
-                SELECT 
-                    c.*, 
-                    m.file_url,
-                    m.file_name
-                FROM sgs_chapter_content c
-                LEFT JOIN sgs_file_storage_metadata m 
-                    ON CAST(c.chapter_id AS TEXT) = CAST(m.entity_id AS TEXT)
-                    OR CAST(c.content_format AS TEXT) = CAST(m.file_id AS TEXT)
-                WHERE c.chapter_id = ANY($1::int[])
-                ORDER BY c.chapter_id ASC
-            `, [parsedChapterIds]);
-            chapterRows = dbRes.rows;
+            chapterRows = await fetchChaptersWithValidPdf(parsedChapterIds);
         } else if (title || (subject && subject !== 'Select')) {
             const searchKey = title || subject;
             const dbRes = await pool.query(`
                 SELECT 
                     c.*, 
                     m.file_url,
-                    m.file_name
+                    m.file_name,
+                    m.is_textbook
                 FROM sgs_chapter_content c
-                LEFT JOIN sgs_file_storage_metadata m 
-                    ON CAST(c.chapter_id AS TEXT) = CAST(m.entity_id AS TEXT)
-                    OR CAST(c.content_format AS TEXT) = CAST(m.file_id AS TEXT)
+                LEFT JOIN LATERAL (
+                    SELECT m2.file_url, m2.file_name, m2.is_textbook, m2.file_id
+                    FROM sgs_file_storage_metadata m2
+                    WHERE (
+                        CAST(c.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
+                        OR CAST(c.content_format AS TEXT) = CAST(m2.file_id AS TEXT)
+                    )
+                      AND COALESCE(m2.entity_type, 'CHAPTER_STUDY_MATERIAL') = 'CHAPTER_STUDY_MATERIAL'
+                      AND COALESCE(m2.record_status, 'Active') = 'Active'
+                      AND (COALESCE(m2.is_textbook, false) = true OR COALESCE(m2.file_name, '') ILIKE '%.pdf')
+                    ORDER BY COALESCE(m2.is_textbook, false) DESC, m2.file_id DESC
+                    LIMIT 1
+                ) m ON TRUE
                 WHERE c.chapter_name ILIKE $1 OR c.content_title ILIKE $1
                 ORDER BY c.chapter_id ASC
                 LIMIT 3
@@ -619,43 +673,7 @@ export const generateQuestionPaper = async (req, res) => {
         }
         const uniqueChapters = Array.from(uniqueChaptersMap.values());
 
-        let aiParts = [];
-        let combinedTextPrompt = "";
-        const chapterNames = [];
-        const MAX_CHAPTER_CHARS = 12000;
-
-        for (const ch of uniqueChapters) {
-            const chName = ch.chapter_name || ch.content_title || `Chapter ${ch.chapter_id}`;
-            chapterNames.push(chName);
-
-            const textContent = String(ch.text_column || ch.full_text_content || '').trim();
-            const rawFileUrl = ch.file_url && String(ch.file_url).trim() !== '' ? String(ch.file_url).trim() : '';
-            const isPdf = (ch.content_format && String(ch.content_format).toLowerCase().includes('pdf')) || Boolean(rawFileUrl);
-            const pdfUrl = rawFileUrl ? normalizeStorageUrl(rawFileUrl) : '';
-
-            if ((isPdf || !textContent) && (rawFileUrl || pdfUrl)) {
-                try {
-                    const pdfBuffer = await fetchStorageBuffer(rawFileUrl || pdfUrl);
-                    aiParts.push({
-                        inlineData: {
-                            data: pdfBuffer.toString('base64'),
-                            mimeType: "application/pdf"
-                        }
-                    });
-                    combinedTextPrompt += `\n--- CHAPTER: "${chName}" (Refer to attached PDF document for "${chName}") ---\n`;
-                    continue;
-                } catch (pdfErr) {
-                    console.warn(`⚠️ Failed to download PDF for chapter ${ch.chapter_id} (${pdfUrl || rawFileUrl}), falling back to text:`, pdfErr.message);
-                }
-            }
-
-            if (textContent) {
-                const boundedText = textContent.length > MAX_CHAPTER_CHARS
-                    ? `${textContent.slice(0, MAX_CHAPTER_CHARS)}\n...[truncated for faster exam generation]`
-                    : textContent;
-                combinedTextPrompt += `\n--- CHAPTER: "${chName}" ---\n"""\n${boundedText}\n"""\n`;
-            }
-        }
+        const { aiParts, combinedTextPrompt, chapterNames } = await buildChapterAiParts(uniqueChapters, 12000);
 
         const chapterTitleDisplay = chapterNames.length > 0
             ? chapterNames.join(', ')
@@ -700,7 +718,7 @@ CRITICAL TEACHER-CONFIGURED BLUEPRINT (HIGHEST PRIORITY):
 ${requestBlueprintText}
 """
 - Generate the exact question types, counts, and mark allocations specified above.
-- Every question type requested in the blueprint (such as MCQ, Fill in the Blanks, True/False, One Word Answer, Short Answer, Match the Following, Long Answer, etc.) MUST appear with complete question text and answers.`;
+- Every question type requested in the blueprint (such as MCQ, One Word Answer, Fill in the Blanks, True/False, Short Answer, Match the Following, Long Answer, etc.) MUST appear with complete question text, exact matching "type" label, and answers.`;
         } else if (isCompetitive) {
             patternInstruction = `
 CRITICAL COMPETITIVE EXAM PATTERN (${examType}):
@@ -715,7 +733,7 @@ CLASS TEST PATTERN (${targetMarks} Marks):
 - Title: "${title || chapterTitleDisplay}"
 - Create a concise Class Test totaling EXACTLY ${targetMarks} marks:
   - Section A: Multiple Choice Questions (MCQs)
-  - Section B: Very Short Answer Questions
+  - Section B: Very Short Answer / One Word Answer Questions
   - Section C: Short Answer Questions
   - Section D: Long / Analytical Question
   (Scale question counts and marks so the sum equals ${targetMarks}).`;
@@ -731,7 +749,7 @@ ${matchedBlueprint}
             const isSpecificType = questionType && questionType !== 'All';
             patternInstruction = isSpecificType
                 ? `CRITICAL: Generate ONLY "${questionType}" questions totaling ${targetMarks} marks.`
-                : `Generate a balanced mix of MCQs, Short Answer, and Long Answer questions totaling ${targetMarks} marks.`;
+                : `Generate a balanced mix of MCQs, One Word Answer, Short Answer, and Long Answer questions totaling ${targetMarks} marks.`;
         }
 
         const extraConstraints = [
@@ -773,7 +791,7 @@ REQUIRED JSON ARRAY SCHEMA:
     "questionNumber": 1,
     "question": "Direct, complete question text here",
     "questionText": "Direct, complete question text here",
-    "type": "MCQ | Short Answer | Long Answer | Fill in the Blanks | True/False | Matching | Case Study | Diagram",
+    "type": "MCQ | One Word Answer | Short Answer | Long Answer | Fill in the Blanks | True/False | Matching | Case Study | Diagram",
     "options": ["Option A", "Option B", "Option C", "Option D"],
     "answer": "Complete correct answer and marking scheme",
     "marks": 1,
@@ -894,7 +912,7 @@ export const rewriteOrReplaceQuestion = async (req, res) => {
                 );
                 if (chRes.rows.length > 0) {
                     const ch = chRes.rows[0];
-                    const txt = ch.text_column || ch.full_text_content || '';
+                    const txt = ch.full_text_content || ch.text_column || '';
                     chapterContext = `Chapter: "${ch.chapter_name}"\n${txt ? `Context:\n${txt.slice(0, 4000)}` : ''}`;
                 }
             } catch (_) {}
@@ -1079,38 +1097,59 @@ export const getSavedQuestionPapers = async (req, res) => {
 };
 
 // ==========================================
-// 13. COMPETITIVE EXAM PREP MODULE (Topic Constrained)
+// 13. COMPETITIVE EXAM PREP MODULE (Topic & Chapter Constrained, 1..100 Questions)
 // ==========================================
 export const generateCompetitiveContent = async (req, res) => {
     const { 
         examTarget, 
         subject, 
         topic, 
+        chapterId,
+        chapterIds,
         taughtTopics = [], 
         classLevel, 
         contentType, 
         userInfo, 
         totalMarks, 
+        questionCount: reqQuestionCount,
+        marksEach: reqMarksEach,
         examDifficulty = 'Medium',
         scheduledStartTime, 
         scheduledEndTime  
-    } = req.body;
+    } = req.body || {};
     
     if (!examTarget || !subject || !contentType || !classLevel) {
         return res.status(400).json({ error: "Exam target, subject, class level, and content type are required." });
     }
 
-    const validDifficulties = ['Easy', 'Medium', 'Hard']; 
+    const validDifficulties = ['Foundational', 'Core', 'Advanced', 'Easy', 'Medium', 'Hard'];
     const validatedDifficulty = validDifficulties.includes(examDifficulty) ? examDifficulty : 'Medium';
 
-    const validMarks = [20, 30, 50, 70, 100];
     let questionCount = 0;
+    let marksEach = 1;
+    let computedTotalMarks = Number(totalMarks) || 0;
 
     if (contentType !== "PrepMaterial") {
-        if (!totalMarks || !validMarks.includes(parseInt(totalMarks))) {
-            return res.status(400).json({ error: "For exams, totalMarks must be exactly 20, 30, 50, 70, or 100." });
+        const rawCount = reqQuestionCount !== undefined && reqQuestionCount !== null && reqQuestionCount !== ''
+            ? Number(reqQuestionCount)
+            : Number(totalMarks);
+
+        if (!Number.isInteger(rawCount) || rawCount < 1 || rawCount > 100) {
+            return res.status(400).json({
+                error: "questionCount (or totalMarks when questionCount is omitted) must be an integer between 1 and 100."
+            });
         }
-        questionCount = parseInt(totalMarks);
+
+        questionCount = rawCount;
+        if (reqMarksEach !== undefined && reqMarksEach !== null && reqMarksEach !== '' && Number(reqMarksEach) > 0) {
+            marksEach = Number(reqMarksEach);
+            computedTotalMarks = Math.round(questionCount * marksEach * 100) / 100;
+        } else if (Number.isFinite(Number(totalMarks)) && Number(totalMarks) > 0) {
+            computedTotalMarks = Number(totalMarks);
+            marksEach = Math.round((computedTotalMarks / questionCount) * 100) / 100;
+        } else {
+            computedTotalMarks = questionCount;
+        }
     }
 
     try {
@@ -1118,7 +1157,7 @@ export const generateCompetitiveContent = async (req, res) => {
         let isJsonExpected = false;
         
         const classNumStr = classLevel.replace(/\D/g, '') || "8"; 
-        const classNum = parseInt(classNumStr);
+        const classNum = parseInt(classNumStr, 10);
         
         let trackInfo = "Standard Competitive Track: +4 Marks, -1 Negative Marking.";
         if (examBlueprints[classNumStr] && examBlueprints[classNumStr][examTarget]) {
@@ -1129,11 +1168,32 @@ export const generateCompetitiveContent = async (req, res) => {
             trackInfo = "Target Elite Track: Strict national patterns (+4/-1).";
         }
 
+        // Optional chapter lookup using the same active PDF + full_text_content fallback
+        let rawChapterList = [];
+        if (Array.isArray(chapterIds) && chapterIds.length > 0) rawChapterList = chapterIds;
+        else if (chapterId !== undefined && chapterId !== null && chapterId !== '') rawChapterList = [chapterId];
+
+        const parsedChapterIds = rawChapterList
+            .map(id => (typeof id === 'object' ? (id.chapter_id || id.id || id.value) : id))
+            .map(id => parseInt(String(id).trim(), 10))
+            .filter(id => !isNaN(id) && id > 0);
+
+        let aiParts = [];
+        let chapterSourceBlock = "";
+        if (parsedChapterIds.length > 0) {
+            const chapterRows = await fetchChaptersWithValidPdf(parsedChapterIds);
+            const built = await buildChapterAiParts(chapterRows, 12000);
+            aiParts = built.aiParts;
+            chapterSourceBlock = built.combinedTextPrompt
+                ? `\nSOURCE CHAPTER MATERIAL:\n${built.combinedTextPrompt}\n`
+                : '';
+        }
+
         const topicInstruction = taughtTopics && taughtTopics.length > 0 
             ? `CRITICAL: You MUST ONLY generate content/questions from the following taught topics: ${taughtTopics.join(', ')}. DO NOT include concepts from any other part of the syllabus.`
             : `Generate content/questions covering the standard syllabus for "${topic}".`;
 
-        const solutionGuidance = questionCount >= 50
+        const solutionGuidance = questionCount >= 45
             ? "Concise 1-2 line solution using ONLY Class logic."
             : `Step-by-step explanation using ONLY Class ${classLevel} logic.`;
 
@@ -1142,11 +1202,12 @@ export const generateCompetitiveContent = async (req, res) => {
 Target Exam: ${examTarget}
 Student Class: ${classLevel} (Approx age: ${classNum + 5} years old)
 Institutional Track Guidelines: ${trackInfo}
-
+${chapterSourceBlock}
 INSTRUCTIONS:
 1. ${topicInstruction}
 2. You MUST ONLY use concepts strictly appropriate for a Class ${classLevel} syllabus, adhering to the SGS Eduhunt micro-schedules. 
 3. Difficulty Level: ${validatedDifficulty}.
+4. Frame every question directly without phrases like "According to the textbook" or "Based on the provided PDF".
 `;
 
         if (contentType === "PrepMaterial") {
@@ -1162,7 +1223,7 @@ Provide:
             isJsonExpected = true;
             prompt = `
 You are an expert ${examTarget} paper setter.
-Generate EXACTLY ${questionCount} multiple-choice questions for ${subject} on "${topic}". Each question is 1 mark.
+Generate EXACTLY ${questionCount} multiple-choice questions for ${subject} on "${topic}". Each question is worth ${marksEach} mark(s) for a total of ${computedTotalMarks} marks.
 
 ${classGuardrail}
 
@@ -1173,14 +1234,16 @@ ${classGuardrail}
   "topic": "${topic}",
   "classLevel": "${classLevel}",
   "difficulty": "${validatedDifficulty}",
-  "totalMarks": ${questionCount},
+  "questionCount": ${questionCount},
+  "marksEach": ${marksEach},
+  "totalMarks": ${computedTotalMarks},
   "questions": [
     {
       "questionNumber": 1,
       "questionText": "...",
       "options": ["...", "...", "...", "..."],
       "correctAnswer": "Exact text of the correct option",
-      "marks": 1,
+      "marks": ${marksEach},
       "difficulty": "${validatedDifficulty}",
       "detailedSolution": "${solutionGuidance}"
     }
@@ -1189,7 +1252,9 @@ ${classGuardrail}
 `;
         }
 
-        const aiResult = await model.generateContent(prompt);
+        aiParts.unshift({ text: prompt });
+        const aiInput = aiParts.length === 1 && aiParts[0].text ? aiParts[0].text : aiParts;
+        const aiResult = await model.generateContent(aiInput);
         const rawText = extractAIText(aiResult);
         
         await logAIUsage(
@@ -1648,4 +1713,3 @@ export const handleTextToSpeech = async (req, res) => {
         res.status(500).json({ error: "Voice generation failed", details: err.message });
     }
 };
-
