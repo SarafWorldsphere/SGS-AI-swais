@@ -386,36 +386,33 @@ async function getDynamicExamBlueprint(examType, classLevel, subject) {
     return getSchoolBlueprint(examType, classLevel, subject);
 }
 
-// Helper: Fetch chapter rows with ONLY active textbook/PDF study material attachments
+// Helper: Fetch chapter rows from sgs_chapter_master with ONLY active textbook/PDF study material attachments
 async function fetchChaptersWithValidPdf(parsedChapterIds) {
     if (!Array.isArray(parsedChapterIds) || parsedChapterIds.length === 0) return [];
     const dbRes = await pool.query(`
         SELECT 
-            c.*, 
+            cm.*, 
             m.file_url,
             m.file_name,
             m.is_textbook
-        FROM sgs_chapter_content c
+        FROM sgs_chapter_master cm
         LEFT JOIN LATERAL (
             SELECT m2.file_url, m2.file_name, m2.is_textbook, m2.file_id
             FROM sgs_file_storage_metadata m2
-            WHERE (
-                CAST(c.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
-                OR CAST(c.content_format AS TEXT) = CAST(m2.file_id AS TEXT)
-            )
-              AND COALESCE(m2.entity_type, 'CHAPTER_STUDY_MATERIAL') = 'CHAPTER_STUDY_MATERIAL'
+            WHERE CAST(cm.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
+              AND m2.entity_type = 'CHAPTER_STUDY_MATERIAL'
               AND COALESCE(m2.record_status, 'Active') = 'Active'
               AND (COALESCE(m2.is_textbook, false) = true OR COALESCE(m2.file_name, '') ILIKE '%.pdf')
             ORDER BY COALESCE(m2.is_textbook, false) DESC, m2.file_id DESC
             LIMIT 1
         ) m ON TRUE
-        WHERE c.chapter_id = ANY($1::int[])
-        ORDER BY c.chapter_id ASC
+        WHERE cm.chapter_id = ANY($1::int[])
+        ORDER BY cm.chapter_id ASC
     `, [parsedChapterIds]);
     return dbRes.rows;
 }
 
-// Helper: Attach valid PDF if available & %PDF verified, otherwise fall back cleanly to full_text_content/text_column
+// Helper: Attach valid PDF if available & %PDF verified, otherwise fall back cleanly to any text column if present
 async function buildChapterAiParts(chapters, maxCharsPerChapter = 12000) {
     const aiParts = [];
     let combinedTextPrompt = "";
@@ -515,30 +512,25 @@ export const generateLessonPlan = async (req, res) => {
     try {
         const result = await pool.query(`
             SELECT 
-                c.*, 
+                cm.*, 
                 m.file_url,
                 m.file_name,
                 m.is_textbook,
                 sm.subject_name AS db_subject_name
-            FROM sgs_chapter_content c
-            LEFT JOIN sgs_chapter_master cm
-                ON CAST(c.chapter_id AS TEXT) = CAST(cm.chapter_id AS TEXT)
+            FROM sgs_chapter_master cm
             LEFT JOIN LATERAL (
                 SELECT m2.file_url, m2.file_name, m2.is_textbook, m2.file_id
                 FROM sgs_file_storage_metadata m2
-                WHERE (
-                    CAST(c.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
-                    OR CAST(c.content_format AS TEXT) = CAST(m2.file_id AS TEXT)
-                )
-                  AND COALESCE(m2.entity_type, 'CHAPTER_STUDY_MATERIAL') = 'CHAPTER_STUDY_MATERIAL'
+                WHERE CAST(cm.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
+                  AND m2.entity_type = 'CHAPTER_STUDY_MATERIAL'
                   AND COALESCE(m2.record_status, 'Active') = 'Active'
                   AND (COALESCE(m2.is_textbook, false) = true OR COALESCE(m2.file_name, '') ILIKE '%.pdf')
                 ORDER BY COALESCE(m2.is_textbook, false) DESC, m2.file_id DESC
                 LIMIT 1
             ) m ON TRUE
             LEFT JOIN sgs_subject_master sm
-                ON CAST(COALESCE(c.subject_id, cm.subject_id) AS TEXT) = CAST(sm.subject_id AS TEXT)
-            WHERE c.chapter_id = $1
+                ON CAST(cm.subject_id AS TEXT) = CAST(sm.subject_id AS TEXT)
+            WHERE cm.chapter_id = $1
             LIMIT 1
         `, [chapterId]);
 
@@ -547,7 +539,7 @@ export const generateLessonPlan = async (req, res) => {
         }
 
         const row = result.rows[0];
-        const chapter_name = (row.chapter_name || row.content_title || "Chapter").trim();
+        const chapter_name = (row.chapter_name || "Chapter").trim();
         const finalTopic = topic && String(topic).trim() !== '' ? String(topic).trim() : chapter_name;
         const resolvedSubjectFromDb = row.db_subject_name ? String(row.db_subject_name).trim() : '';
         const finalSubject = resolvedSubjectFromDb
@@ -722,7 +714,7 @@ export const generateQuestionPaper = async (req, res) => {
             : null;
         const durationMinutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? parsedMinutes : null;
 
-        // Fetch selected chapters and ONLY active textbook/PDF attachments (falling back to full_text_content)
+        // Fetch selected chapters from sgs_chapter_master and ONLY active textbook/PDF attachments
         let chapterRows = [];
         if (parsedChapterIds.length > 0) {
             chapterRows = await fetchChaptersWithValidPdf(parsedChapterIds);
@@ -730,26 +722,23 @@ export const generateQuestionPaper = async (req, res) => {
             const searchKey = title || subject;
             const dbRes = await pool.query(`
                 SELECT 
-                    c.*, 
+                    cm.*, 
                     m.file_url,
                     m.file_name,
                     m.is_textbook
-                FROM sgs_chapter_content c
+                FROM sgs_chapter_master cm
                 LEFT JOIN LATERAL (
                     SELECT m2.file_url, m2.file_name, m2.is_textbook, m2.file_id
                     FROM sgs_file_storage_metadata m2
-                    WHERE (
-                        CAST(c.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
-                        OR CAST(c.content_format AS TEXT) = CAST(m2.file_id AS TEXT)
-                    )
-                      AND COALESCE(m2.entity_type, 'CHAPTER_STUDY_MATERIAL') = 'CHAPTER_STUDY_MATERIAL'
+                    WHERE CAST(cm.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
+                      AND m2.entity_type = 'CHAPTER_STUDY_MATERIAL'
                       AND COALESCE(m2.record_status, 'Active') = 'Active'
                       AND (COALESCE(m2.is_textbook, false) = true OR COALESCE(m2.file_name, '') ILIKE '%.pdf')
                     ORDER BY COALESCE(m2.is_textbook, false) DESC, m2.file_id DESC
                     LIMIT 1
                 ) m ON TRUE
-                WHERE c.chapter_name ILIKE $1 OR c.content_title ILIKE $1
-                ORDER BY c.chapter_id ASC
+                WHERE cm.chapter_name ILIKE $1
+                ORDER BY cm.chapter_id ASC
                 LIMIT 3
             `, [`%${searchKey}%`]);
             chapterRows = dbRes.rows;
@@ -1053,13 +1042,12 @@ export const rewriteOrReplaceQuestion = async (req, res) => {
         if (chapterId && !isNaN(parseInt(chapterId, 10))) {
             try {
                 const chRes = await pool.query(
-                    `SELECT * FROM sgs_chapter_content WHERE chapter_id = $1 LIMIT 1`,
+                    `SELECT * FROM sgs_chapter_master WHERE chapter_id = $1 LIMIT 1`,
                     [parseInt(chapterId, 10)]
                 );
                 if (chRes.rows.length > 0) {
                     const ch = chRes.rows[0];
-                    const txt = ch.full_text_content || ch.text_column || '';
-                    chapterContext = `Chapter: "${ch.chapter_name}"\n${txt ? `Context:\n${txt.slice(0, 4000)}` : ''}`;
+                    chapterContext = `Chapter: "${ch.chapter_name}"`;
                 }
             } catch (_) {}
         }
@@ -1356,7 +1344,7 @@ export const generateCompetitiveContent = async (req, res) => {
             trackInfo = "Target Elite Track: Strict national patterns (+4/-1).";
         }
 
-        // Optional chapter lookup using the same active PDF + full_text_content fallback
+        // Optional chapter lookup from sgs_chapter_master + active PDF
         let rawChapterList = [];
         if (Array.isArray(chapterIds) && chapterIds.length > 0) rawChapterList = chapterIds;
         else if (chapterId !== undefined && chapterId !== null && chapterId !== '') rawChapterList = [chapterId];
