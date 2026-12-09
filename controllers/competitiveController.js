@@ -225,26 +225,23 @@ export const generateCompetitiveContent = async (req, res) => {
         if (parsedChapterIds.length > 0) {
             const dbRes = await pool.query(`
                 SELECT
-                    c.*,
+                    cm.*,
                     m.file_url,
                     m.file_name,
                     m.is_textbook
-                FROM sgs_chapter_content c
+                FROM sgs_chapter_master cm
                 LEFT JOIN LATERAL (
                     SELECT m2.file_url, m2.file_name, m2.is_textbook, m2.file_id
                     FROM sgs_file_storage_metadata m2
-                    WHERE (
-                        CAST(c.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
-                        OR CAST(c.content_format AS TEXT) = CAST(m2.file_id AS TEXT)
-                    )
-                      AND COALESCE(m2.entity_type, 'CHAPTER_STUDY_MATERIAL') = 'CHAPTER_STUDY_MATERIAL'
+                    WHERE CAST(cm.chapter_id AS TEXT) = CAST(m2.entity_id AS TEXT)
+                      AND m2.entity_type = 'CHAPTER_STUDY_MATERIAL'
                       AND COALESCE(m2.record_status, 'Active') = 'Active'
                       AND (COALESCE(m2.is_textbook, false) = true OR COALESCE(m2.file_name, '') ILIKE '%.pdf')
                     ORDER BY COALESCE(m2.is_textbook, false) DESC, m2.file_id DESC
                     LIMIT 1
                 ) m ON TRUE
-                WHERE c.chapter_id = ANY($1::int[])
-                ORDER BY c.chapter_id ASC
+                WHERE cm.chapter_id = ANY($1::int[])
+                ORDER BY cm.chapter_id ASC
             `, [parsedChapterIds]);
 
             for (const ch of dbRes.rows) {
